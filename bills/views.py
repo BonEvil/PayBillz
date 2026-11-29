@@ -130,7 +130,19 @@ def category_edit(request, pk=None):
     return render(request, 'bills/form.html', {'form': form, 'title': 'Edit category' if category else 'Add category', 'cancel': 'bills:category_list', **icon_context()})
 
 
+def dashboard_return_context(request):
+    # Accept only a period index, never an arbitrary redirect URL.
+    raw = request.POST.get('period', request.GET.get('period', ''))
+    try:
+        period = max(0, int(raw))
+    except ValueError:
+        return {}
+    return {'return_period': period,
+            'cancel_url': f"{reverse('bills:dashboard')}?period={period}"}
+
+
 def occurrence_edit(request, pk):
+    return_context = dashboard_return_context(request)
     row = get_object_or_404(Occurrence.objects.select_related('bill__category'), pk=pk)
     if hasattr(row,'payment'):
         return render(request,'bills/message.html',{'title':'Paid occurrence','message':'Undo its payment before changing the expected amount or due date.'},status=409)
@@ -141,10 +153,11 @@ def occurrence_edit(request, pk):
         if 'due_date' in changed: row.due_overridden = True
         if 'expected' in changed: row.amount_overridden = True
         row.save()
-        return redirect('bills:dashboard')
-    return render(request,'bills/form.html',{'form':form,'title':f'Adjust {row.name} ({row.original_due})','cancel':'bills:dashboard'})
+        return redirect(return_context.get('cancel_url', reverse('bills:dashboard')))
+    return render(request,'bills/form.html',{**return_context, 'form':form,'title':f'Adjust {row.name} ({row.original_due})','cancel':'bills:dashboard'})
 
 def payment_edit(request, pk):
+    return_context = dashboard_return_context(request)
     row = get_object_or_404(Occurrence.objects.select_related('bill', 'pay_schedule'), pk=pk)
     payment = Payment.objects.filter(occurrence=row).first()
     form = PaymentForm(request.POST or None, instance=payment, initial={'amount':payment.amount if payment else row.expected,'paid_date':payment.paid_date if payment else timezone.localdate(), 'payment_revision':row.payment_revision})
@@ -171,8 +184,8 @@ def payment_edit(request, pk):
                     Payment.objects.create(occurrence=row, amount=form.cleaned_data['amount'], paid_date=form.cleaned_data['paid_date'])
         except IntegrityError:
             return render(request,'bills/message.html',{'title':'Payment changed','message':'This payment changed. Reload it before saving.'},status=409)
-        return redirect('bills:dashboard')
-    return render(request,'bills/form.html',{'form':form,'title':f'{"Correct completion" if payment else "Complete income" if row.is_income else "Complete bill"}: {row.name} ({row.due_date})','cancel':'bills:dashboard', 'submit_label':'Save correction' if payment else 'Mark complete'})
+        return redirect(return_context.get('cancel_url', reverse('bills:dashboard')))
+    return render(request,'bills/form.html',{**return_context, 'form':form,'title':f'{"Correct completion" if payment else "Complete income" if row.is_income else "Complete bill"}: {row.name} ({row.due_date})','cancel':'bills:dashboard', 'submit_label':'Save correction' if payment else 'Mark complete'})
 
 def payment_undo(request, pk):
     row = get_object_or_404(Occurrence, pk=pk)

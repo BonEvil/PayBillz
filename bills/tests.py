@@ -713,3 +713,56 @@ class IncomeCompletionTests(TestCase):
         self.assertGreater(len(all_rows.context['rows']),2)
         invalid=self.client.get(reverse('bills:history'),{'status':'invalid'})
         self.assertEqual(invalid.context['status'],'all')
+
+class SelectedPeriodFlowTests(TestCase):
+    def setUp(self):
+        self.clock = patch('django.utils.timezone.localdate', return_value=date(2026, 11, 29))
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+        PaySchedule.objects.create(name='Paycheck', expected_amount=1000,
+            anchor_date=date(2026, 11, 15), recurrence={'kind':'monthly_dates','days':[15,31]})
+        Bill.objects.create(name='December bill', amount=100,
+            start_date=date(2026, 12, 1), recurrence={'kind':'interval','unit':'months','every':1})
+
+    def test_next_period_survives_multiple_completions_and_empty_bucket(self):
+        page = self.client.get('/?period=1')
+        self.assertEqual(page.context['selected']['start'], date(2026, 11, 30))
+        for row in page.context['selected']['rows']:
+            url = reverse('bills:payment_edit', args=[row.pk])
+            self.assertContains(page, f'{url}?period=1')
+            form = self.client.get(url + '?period=1')
+            self.assertContains(form, 'name="period" value="1"')
+            self.assertContains(form, 'href="/?period=1"')
+            result = self.client.post(url, {'amount':str(row.expected),
+                'paid_date':'2026-11-29','payment_revision':0,'period':'1'}, follow=True)
+            self.assertEqual(result.redirect_chain, [('/?period=1', 302)])
+            self.assertEqual(result.context['selected']['start'], date(2026, 11, 30))
+            self.assertNotContains(result, f'data-occurrence="{row.pk}"')
+        self.assertContains(result, 'No pending transactions this pay period.')
+        self.assertEqual(self.client.get('/').context['period'], 0)
+
+    def test_invalid_payment_keeps_period_for_retry(self):
+        row = self.client.get('/?period=1').context['selected']['rows'][0]
+        url = reverse('bills:payment_edit', args=[row.pk])
+        response = self.client.post(url, {'amount':'-1','paid_date':'2026-11-29',
+            'payment_revision':0,'period':'1'})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'name="period" value="1"')
+        self.assertContains(response, 'href="/?period=1"')
+        self.assertFalse(Payment.objects.filter(occurrence=row).exists())
+
+    def test_adjust_and_invalid_return_context(self):
+        row = self.client.get('/?period=1').context['selected']['rows'][0]
+        url = reverse('bills:occurrence_edit', args=[row.pk])
+        response = self.client.post(url, {'due_date':str(row.due_date),
+            'expected':'125','period':'1'})
+        self.assertRedirects(response, '/?period=1')
+        url = reverse('bills:payment_edit', args=[row.pk])
+        for value in ['bad', 'https://example.com', '-1', '0']:
+            with self.subTest(period=value):
+                response = self.client.get(url, {'period':value})
+                self.assertEqual(response.status_code, 200)
+                self.assertNotContains(response, 'href="https://example.com"')
+        response = self.client.post(url, {'amount':'125','paid_date':'2026-11-29',
+            'payment_revision':0})
+        self.assertRedirects(response, '/')
